@@ -1,6 +1,8 @@
-# translate-tool
+# 超极简翻译 translate-tool
 
 极简 Linux 截图翻译：框选屏幕文字，OCR 识别后翻译，译文盖回原图位置。
+
+![演示](docs/demo.png)
 
 ## 功能
 
