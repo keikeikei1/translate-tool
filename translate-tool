@@ -431,6 +431,10 @@ class Window(Gtk.ApplicationWindow):
         copy = Gtk.Button(label="复制译文")
         copy.connect("clicked", lambda _: self.copy())
         header.pack_end(copy)
+        if hasattr(self, "save_image"):
+            save_btn = Gtk.Button(label="保存截图")
+            save_btn.connect("clicked", lambda _: self.save_image())
+            header.pack_end(save_btn)
         self.status = Gtk.Label()
         header.pack_end(self.status)
         self.set_titlebar(header)
@@ -563,8 +567,8 @@ class TextWindow(Window):
 
 class ShotWindow(Window):
     def __init__(self, app, pix):
-        super().__init__(app, "截图翻译")
         self.pix, self.boxes, self.done = pix, None, {}
+        super().__init__(app, "截图翻译")
         w, h = pix.get_width(), pix.get_height()
         k = min(1, 1800 / w, 920 / h)
         self.set_default_size(max(420, int(w * k)), int(h * k) + 48)
@@ -582,6 +586,22 @@ class ShotWindow(Window):
         cr.paint()
         for i, text in self.done.items():
             paint(cr, self.boxes[i], text, *self.boxes[i]["colors"])
+
+    def save_image(self):
+        import datetime
+        w, h = self.pix.get_width(), self.pix.get_height()
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surface)
+        Gdk.cairo_set_source_pixbuf(cr, self.pix, 0, 0)
+        cr.paint()
+        for i, text in self.done.items():
+            paint(cr, self.boxes[i], text, *self.boxes[i]["colors"])
+        folder = os.path.join(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.expanduser("~/图片"), "翻译截图")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, datetime.datetime.now().strftime("%Y%m%d-%H%M%S.png"))
+        surface.write_to_png(path)
+        self.status.set_text("已保存")
+        notify(f"已保存:{path}")
 
     def run(self):
         self.gen += 1
