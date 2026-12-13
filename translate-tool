@@ -89,6 +89,23 @@ def save_lang(lang):
         f.write(lang)
 
 
+SRC_LANGS = ["自动", "English", "日本語", "中文", "한국어"]
+SRC_FILE = os.path.join(GLib.get_user_state_dir(), "translate-tool", "src")
+
+
+def load_src():
+    try:
+        v = open(SRC_FILE).read().strip()
+        return v if v in SRC_LANGS else "自动"
+    except OSError:
+        return "自动"
+
+
+def save_src(v):
+    os.makedirs(os.path.dirname(SRC_FILE), exist_ok=True)
+    open(SRC_FILE, "w").write(v)
+
+
 def notify(msg):
     print(msg, file=sys.stderr)
     try:
@@ -143,7 +160,9 @@ def server_up():
 
 
 def translate(text, lang):
-    prompt = (f"You are a professional translator. Translate the following text into {LANGS[lang]} "
+    src = load_src()
+    hint = "" if src == "自动" else f"The source language is {src}. "
+    prompt = (f"You are a professional translator. {hint}Translate the following text into {LANGS[lang]} "
               f"accurately and naturally, keeping technical terms, IDs, numbers, URLs and code unchanged. "
               f"Output only the translation, no explanation.\n\n{text}")
     body = {"model": active()["model"], "temperature": 0,
@@ -172,7 +191,9 @@ def translate(text, lang):
 def translate_batch(texts, lang):
     """整屏一次请求:编号逐行,省请求也保留上下文。解析失败回退逐行。"""
     numbered = "\n".join(f"[{i+1}] {t}" for i, t in enumerate(texts))
-    prompt = (f"You are a professional translator. Translate each numbered line into {LANGS[lang]} "
+    src = load_src()
+    hint = "" if src == "自动" else f"The source language is {src}. "
+    prompt = (f"You are a professional translator. {hint}Translate each numbered line into {LANGS[lang]} "
               f"accurately and naturally, keeping technical terms, IDs, numbers, URLs and code unchanged. "
               f"Output exactly {len(texts)} lines, each starting with its [number] marker, no explanation.\n\n{numbered}")
     body = {"model": active()["model"], "temperature": 0,
@@ -538,6 +559,10 @@ class Window(Gtk.ApplicationWindow):
         self.drop.set_selected(list(LANGS).index(load_lang()))
         self.drop.connect("notify::selected", self.lang_changed)
         header.pack_start(self.drop)
+        self.src_drop = Gtk.DropDown.new_from_strings(SRC_LANGS)
+        self.src_drop.set_selected(SRC_LANGS.index(load_src()))
+        self.src_drop.connect("notify::selected", self.src_changed)
+        header.pack_start(self.src_drop)
         self.mode_drop = Gtk.DropDown.new_from_strings(["本地", "云端"])
         self.mode_drop.set_selected(1 if load_mode() == "cloud" else 0)
         self.mode_drop.connect("notify::selected", self.mode_changed)
@@ -566,6 +591,10 @@ class Window(Gtk.ApplicationWindow):
 
     def lang_changed(self, *_):
         save_lang(self.lang)
+        self.run()
+
+    def src_changed(self, *_):
+        save_src(SRC_LANGS[self.src_drop.get_selected()])
         self.run()
 
     def mode_changed(self, *_):
