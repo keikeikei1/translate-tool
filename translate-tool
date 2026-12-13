@@ -23,6 +23,7 @@ model = hy-mt2
 api_key =
 target = 简体中文
 ocr_lang = auto
+auto_copy = true
 [cloud]
 api_url = https://api.deepseek.com/v1
 model = deepseek-flash
@@ -35,6 +36,7 @@ def load_config():
         os.makedirs(os.path.dirname(CONF), exist_ok=True)
         with open(CONF, "w", encoding="utf-8") as f:
             f.write(DEFAULT_CONF)
+        os.chmod(CONF, 0o600)
     c = configparser.ConfigParser(interpolation=None)
     c.read_string(DEFAULT_CONF)
     c.read(CONF, encoding="utf-8")
@@ -49,6 +51,7 @@ def save_cloud(url, model, key):
     c["cloud"]["api_url"], c["cloud"]["model"], c["cloud"]["api_key"] = url, model, key
     with open(CONF, "w", encoding="utf-8") as f:
         c.write(f)
+    os.chmod(CONF, 0o600)
     CFG.read(CONF, encoding="utf-8")
 
 
@@ -150,6 +153,11 @@ def translate(text, lang):
         body["thinking"] = {"type": "disabled"}  # 云端关思考,防空回复/慢
     try:
         data = request("/chat/completions", body, timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403, 404):
+            raise
+        import time; time.sleep(1)
+        data = request("/chat/completions", body, timeout=60)
     except Exception:
         import time; time.sleep(1)
         data = request("/chat/completions", body, timeout=60)
@@ -184,11 +192,107 @@ def translate_batch(texts, lang):
     return result
 
 
+def join(a, b):
+    if re.match(CJK, a[-1]) and re.match(CJK, b[0]):
+        return a + b
+    if a.endswith("-") and b[0].islower():
+        return a[:-1] + b
+    return a + " " + b
+
+
+def merge_group(boxes, idxs):
+    g = [boxes[i] for i in idxs]
+    return dict(x=min(b["x"] for b in g), y=min(b["y"] for b in g),
+                x2=max(b["x2"] for b in g), y2=max(b["y2"] for b in g),
+                h=statistics.median([b["h"] for b in g]),
+                fs=statistics.median([b.get("fs", b["h"]) for b in g]),
+                text=" ".join(b["text"] for b in g) if len(g)==1 else __import__("functools").reduce(join,[b["text"] for b in g]), n=len(g),
+                colors=g[0]["colors"],
+                room=(max(b.get("room", (b["x2"], b["y2"]))[0] for b in g), max(b["y2"] for b in g)))
+
+
+END = tuple("。！？.!?:：")
+
+FIELD = re.compile(
+    r"^\s*(?P<label>[^:：。，,]{1,32}?)(?<!\d)(?:：|:(?=\s|\d|$))\s*(?P<value>.*)$")
+VALUE = re.compile(
+    r"^\s*[+\-~≈]?\d[\d.,]*\s*(?:[KMGTP]i?B|B|%|ms|s|[MG]Hz)?"
+    r"(?:\s*\(\s*[\d.]+\s*%\s*\))?\s*$")
+
+
+def is_data(text):
+    """纯数值，或“标签: 值”形式的界面数据行"""
+    if VALUE.match(text):
+        return True
+    m = FIELD.match(text)
+    if not m:
+        return False
+    label, value = m["label"].strip(), m["value"].strip()
+    if not label or len(label.split()) > 4 or label[0].islower():
+        return False
+    if not value:
+        return True
+    if re.match(r"[+\-~≈]?\d", value):
+        return len(value) <= 30 or " " not in value
+    return len(value) <= 20 and len(value.split()) <= 2
+
+
+def can_merge(p, l, H):
+    last = p[-1]
+    if is_data(last["text"]) or is_data(l["text"]):
+        return False
+    gap = l["y"] - last["y2"]
+    overlap = min(l["x2"], last["x2"]) - max(l["x"], last["x"])
+    if not (-0.3 * H < gap < 0.7 * H
+            and abs(l["h"] - last["h"]) < 0.25 * H
+            and overlap > 0
+            and last["x2"] - last["x"] > 8 * H):
+        return False
+    dx = l["x"] - last["x"]
+    left_limit = -3 * H if len(p) == 1 else -H
+    if not (left_limit < dx < H):
+        return False
+    right = max(q["x2"] for q in p + [l])
+    room = right - last["x2"]
+    words = l["text"].split()
+    if len(words) > 1:
+        first_w = (l["x2"] - l["x"]) * len(words[0]) / max(1, len(l["text"]))
+    else:
+        first_w = 2 * H
+    if room > first_w + 0.5 * H and last["text"].rstrip().endswith(END):
+        return False
+    return True
+
+
+def geometric_groups(boxes):
+    if not boxes:
+        return []
+    H = statistics.median([b["h"] for b in boxes])
+    paras = []
+    for i, l in enumerate(boxes):
+        for p in paras:
+            if can_merge([boxes[j] for j in p], l, H):
+                p.append(i)
+                break
+        else:
+            paras.append([i])
+    return paras
+
+
+def is_verse(boxes):
+    """诗歌/列表:多行、行尾多标点、行长参差 -> 逐行对齐,不并段。"""
+    if len(boxes) < 3:
+        return False
+    punct = sum(b["text"].rstrip().endswith(tuple(".,;:!?，。；：！？—-")) for b in boxes)
+    widths = [b["x2"] - b["x"] for b in boxes]
+    return punct >= len(boxes) * 0.5 and max(widths) > min(widths) * 1.3
+
+
 def error_text(e):
     if isinstance(e, urllib.error.HTTPError):
         return f"模型服务返回错误 {e.code},请检查模型名和 API key"
     if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
-        return "翻译超时(30 秒)"
+        return "翻译超时,请重试"
     if isinstance(e, OSError):
         return f"连不上模型服务:{active()['api_url']}"
     return f"翻译失败:{e}"
@@ -198,12 +302,6 @@ def error_text(e):
 CJK = r"[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]"
 
 
-def join(a, b):
-    if re.match(CJK, a[-1]) and re.match(CJK, b[0]):
-        return a + b
-    if a.endswith("-") and b[0].islower():
-        return a[:-1] + b
-    return a + " " + b
 
 
 def ocr_langs():
@@ -218,7 +316,8 @@ def ocr(pix):
     """返回段落列表 {x,y,x2,y2,h,text}。优先 RapidOCR(PP-OCRv6),失败回退 Tesseract。"""
     try:
         return ocr_rapid(pix)
-    except Exception:
+    except Exception as e:
+        print(f"RapidOCR failed, fallback to Tesseract: {e}", file=sys.stderr)
         return ocr_tesseract(pix)
 
 
@@ -235,7 +334,10 @@ def ocr_rapid(pix):
     lines = []
     for p in sorted(segs, key=lambda p: (p["y"], p["x"])):
         for L in lines:
-            if abs((p["y"] + p["y2"]) / 2 - (L["y"] + L["y2"]) / 2) < 0.5 * max(p["h"], L["h"]):
+            h = max(p["h"], L["h"])
+            gap = max(p["x"] - L["x2"], L["x"] - p["x2"])
+            if (abs((p["y"] + p["y2"]) / 2 - (L["y"] + L["y2"]) / 2) < 0.5 * h
+                    and gap < 0.6 * h):
                 L["parts"].append(p)
                 L["x"] = min(L["x"], p["x"]); L["x2"] = max(L["x2"], p["x2"])
                 L["y"] = min(L["y"], p["y"]); L["y2"] = max(L["y2"], p["y2"])
@@ -245,7 +347,7 @@ def ocr_rapid(pix):
             lines.append(dict(p, parts=[p]))
     for L in lines:
         L["parts"].sort(key=lambda p: p["x"])
-        L["text"] = " ".join(p["text"] for p in L["parts"])
+        L["text"] = __import__("functools").reduce(join, [p["text"] for p in L["parts"]])
         del L["parts"]
     lines.sort(key=lambda p: p["y"])
     return lines
@@ -312,9 +414,13 @@ def already_target(text, lang):
     kana = sum("\u3040" <= c <= "\u30ff" for c in letters)
     han = sum("\u4e00" <= c <= "\u9fff" for c in letters)
     if lang == "简体中文":
-        return not kana and han > 0.7 * len(letters)
+        trad = sum(c in "這個人們體設頁檔與國時會來對開關門問題實應當後裡點還進遠運邊達選連過還" for c in text)
+        return not kana and not trad and han > 0.7 * len(letters)
     if lang == "日本語":
         return kana > 0.2 * len(letters)
+    if lang in ("English", "Français", "Deutsch", "Español"):
+        latin = sum(c.isascii() and c.isalpha() for c in letters)
+        return not han and not kana and latin > 0.9 * len(letters)
     return False
 
 
@@ -365,32 +471,26 @@ def room(pix, box, boxes):
 
 
 def paint(cr, box, text, sides, fg):
+    """译文归位:左上角对齐原框,字号=原行高,单行不换行,背景盖满实际占用宽度。"""
     x, y, w, h = box["x"], box["y"], box["x2"] - box["x"], box["y2"] - box["y"]
+    room_w = max(w, box.get("room", (box["x2"], box["y2"]))[0] - x)
     cr.save()
-    left, right, top, bottom = sides
-    diff = lambda a, b: sum(abs(i - j) for i, j in zip(a, b))
-    if diff(left, right) >= diff(top, bottom):
-        grad, ends = cairo.LinearGradient(x, 0, x + w, 0), (left, right)
-    else:
-        grad, ends = cairo.LinearGradient(0, y, 0, y + h), (top, bottom)
-    for stop, color in enumerate(ends):
-        grad.add_color_stop_rgb(stop, *color)
-    cr.set_source(grad)
-    cr.rectangle(x - 3, y - 3, w + 6, h + 6)
-    cr.fill()
     layout = PangoCairo.create_layout(cr)
     layout.set_wrap(Pango.WrapMode.WORD_CHAR)
     layout.set_text(text, -1)
-
-    def fit(width, height):  # 二分找能放下的最大字号
-        layout.set_width(int(width * Pango.SCALE))
-        lo, hi = 7, max(8, int(min(box["h"], box.get("fs", box["h"])) * 0.95))
+    # 二分字号:最大能放进框高的字号;段落尝试均衡断行宽度
+    base = max(7, int(min(box["h"], box.get("fs", box["h"])) * 0.92))
+    widths = [room_w] if box.get("n", 1) == 1 else [room_w * f for f in (1.0, 0.92, 0.85, 0.78)]
+    best = None
+    for cand_w in widths:
+        lo, hi = 7, base
         while lo <= hi:
             mid = (lo + hi) // 2
             font = Pango.FontDescription("Noto Sans CJK SC")
             font.set_absolute_size(mid * Pango.SCALE)
             layout.set_font_description(font)
-            if layout.get_pixel_size()[1] <= height:
+            layout.set_width(int(cand_w * Pango.SCALE))
+            if layout.get_pixel_size()[1] <= h + 4:
                 lo = mid + 1
             else:
                 hi = mid - 1
@@ -398,14 +498,31 @@ def paint(cr, box, text, sides, fg):
         font = Pango.FontDescription("Noto Sans CJK SC")
         font.set_absolute_size(size * Pango.SCALE)
         layout.set_font_description(font)
-        return size
-
-    if fit(w + 3, h + 6) < box["h"] * 0.85:  # 只向右借空白,不向下,防压住下一行
-        rx, by = box["room"]
-        w = rx - x
-        fit(w + 3, h + 6)
+        layout.set_width(int(cand_w * Pango.SCALE))
+        tw0, th0 = layout.get_pixel_size()
+        score = (size, -abs(cand_w - tw0))
+        if best is None or score > best[0]:
+            best = (score, size, cand_w)
+    _, size, cand_w = best
+    font = Pango.FontDescription("Noto Sans CJK SC")
+    font.set_absolute_size(size * Pango.SCALE)
+    layout.set_font_description(font)
+    layout.set_width(int(cand_w * Pango.SCALE))
+    tw, th = layout.get_pixel_size()
+    use_w = max(w, min(room_w, tw))
+    left, right, top, bottom = sides
+    diff = lambda a, b: sum(abs(i - j) for i, j in zip(a, b))
+    if diff(left, right) >= diff(top, bottom):
+        grad, ends = cairo.LinearGradient(x, 0, x + use_w, 0), (left, right)
+    else:
+        grad, ends = cairo.LinearGradient(0, y, 0, y + h), (top, bottom)
+    for stop, color in enumerate(ends):
+        grad.add_color_stop_rgb(stop, *color)
+    cr.set_source(grad)
+    cr.rectangle(x - 3, y - 3, use_w + 6, h + 6)
+    cr.fill()
     cr.set_source_rgb(*fg)
-    cr.move_to(x, y + max(-3, (h - layout.get_pixel_size()[1]) / 2))
+    cr.move_to(x, y if box.get("n", 1) > 1 else y + max(0, (h - th) / 2))
     PangoCairo.show_layout(cr, layout)
     cr.restore()
 
@@ -482,7 +599,7 @@ class Window(Gtk.ApplicationWindow):
         dlg.present()
 
     def copy(self):
-        if self.result:
+        if self.result and CFG["main"].getboolean("auto_copy", fallback=True):
             self.get_display().get_clipboard().set(self.result)
             self.status.set_text("已复制")
 
@@ -567,7 +684,7 @@ class TextWindow(Window):
 
 class ShotWindow(Window):
     def __init__(self, app, pix):
-        self.pix, self.boxes, self.done = pix, None, {}
+        self.pix, self.boxes, self.raw, self.done = pix, [], None, {}
         super().__init__(app, "截图翻译")
         w, h = pix.get_width(), pix.get_height()
         k = min(1, 1800 / w, 920 / h)
@@ -630,7 +747,7 @@ class ShotWindow(Window):
         def work():
             err = None
             try:
-                if self.boxes is None:
+                if self.raw is None:
                     boxes = ocr(self.pix)
                     for b in boxes:
                         b["colors"] = colors(self.pix, b)
@@ -638,19 +755,33 @@ class ShotWindow(Window):
                     for b in boxes:
                         b["fs"] = med_h if 0.7 * med_h < b["h"] < 1.6 * med_h else b["h"]
                         b["room"] = room(self.pix, b, boxes)
-                    self.boxes = boxes
-                self.todo = [i for i, b in enumerate(self.boxes) if not already_target(b["text"], lang)]
+                    self.raw = boxes
+                todo_idx = [i for i, b in enumerate(self.raw) if not already_target(b["text"], lang)]
+                todo_boxes = [self.raw[i] for i in todo_idx]
+                if load_mode() == "main":
+                    ui(lambda: self.status.set_text("正在启动模型…"))
+                    if not server_up():
+                        raise RuntimeError(f"模型服务没启动:{active()['api_url']}")
+                grouped = geometric_groups(todo_boxes)
+                expanded = []
+                for g in grouped:
+                    if is_verse([todo_boxes[i] for i in g]):
+                        expanded += [[i] for i in g]
+                    else:
+                        expanded.append(g)
+                boxes = [merge_group(todo_boxes, g) for g in expanded]
+                ui(lambda: (setattr(self, "boxes", boxes),
+                            setattr(self, "todo", list(range(len(boxes))))))
                 try:
-                    batch = translate_batch([self.boxes[i]["text"] for i in self.todo], lang)
-                    for pos, i in enumerate(self.todo):
-                        if pos in batch:
-                            ui(lambda i=i, t=batch[pos]: add(i, t))
-                    missing = [i for pos, i in enumerate(self.todo) if pos not in batch]
+                    batch = translate_batch([b["text"] for b in boxes], lang)
+                    for pos in batch:
+                        ui(lambda i=pos, t=batch[pos]: add(i, t))
+                    missing = [i for i in range(len(boxes)) if i not in batch]
                 except Exception:
-                    missing = self.todo
+                    missing = list(range(len(boxes)))
                 if missing:
                     with ThreadPoolExecutor(4) as pool:
-                        jobs = {pool.submit(translate, self.boxes[i]["text"], lang): i for i in missing}
+                        jobs = {pool.submit(translate, boxes[i]["text"], lang): i for i in missing}
                         for job in as_completed(jobs):
                             if gen != self.gen:
                                 pool.shutdown(cancel_futures=True)
@@ -707,8 +838,6 @@ def main():
         sys.exit(__doc__)
     pix = None
     if args[0] == "shot":
-        if not server_up():
-            return notify(f"模型服务没启动:{active()['api_url']}")
         try:
             pix = GdkPixbuf.Pixbuf.new_from_file(args[2]) if "--file" in args else take_screenshot()
         except (GLib.Error, IndexError) as e:
