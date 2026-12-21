@@ -376,6 +376,130 @@ class OcrList(list):
     orig_text = ""
 
 
+def _split_text_parts(text, widths):
+    """按区间宽度把 OCR 文字切成对应份（按字符数估算，按宽度比例对齐）"""
+    words = text.split()
+    if len(words) < len(widths):
+        return None
+    total_w = sum(widths)
+    total_c = sum(len(w) for w in words) or 1
+    cuts = []
+    prev = 0
+    cum_w = 0
+    for i, w in enumerate(widths[:-1]):
+        cum_w += w
+        target = cum_w / total_w
+        hi = len(words) - (len(widths) - 1 - i)
+        best = None
+        for k in range(prev + 1, hi + 1):
+            frac = sum(len(x) for x in words[:k]) / total_c
+            d = abs(frac - target)
+            if best is None or d < best[0]:
+                best = (d, k)
+        if best is None:
+            return None
+        cuts.append(best[1])
+        prev = best[1]
+    parts = []
+    start = 0
+    for k in cuts:
+        parts.append(" ".join(words[start:k]))
+        start = k
+    parts.append(" ".join(words[start:]))
+    return parts if all(parts) else None
+
+
+def _split_parts_by_pixels(pix, box):
+    """看列投影找大间隔；间隔要够宽且中间有底色/边框变化才切，避免误伤长句"""
+    data, stride, n = pix.get_pixels(), pix.get_rowstride(), pix.get_n_channels()
+    W, H = pix.get_width(), pix.get_height()
+    x0, y0 = int(box["x"]), int(box["y"])
+    x1, y1 = min(W - 1, int(box["x2"])), min(H - 1, int(box["y2"]))
+    h = max(1, y1 - y0 + 1)
+    def lum(x, y):
+        p = data[y * stride + x * n:y * stride + x * n + 3]
+        return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+    vals = sorted(lum(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1))
+    if not vals:
+        return None
+    med = vals[len(vals) // 2]
+    counts = [sum(1 for y in range(y0, y1 + 1) if abs(lum(x, y) - med) > 70)
+              for x in range(x0, x1 + 1)]
+    thresh = max(1, int(h * 0.04))
+    segs = []
+    st = None
+    for i, c in enumerate(counts):
+        v = c >= thresh
+        if v and st is None:
+            st = i
+        elif not v and st is not None:
+            segs.append((st, i - 1))
+            st = None
+    if st is not None:
+        segs.append((st, len(counts) - 1))
+    if len(segs) < 2:
+        return None
+    cuts = []
+    for a, b in zip(segs, segs[1:]):
+        gs, ge = a[1] + 1, b[0] - 1
+        gw = ge - gs + 1
+        if gw <= 0.55 * h:
+            continue
+        ia, ib = gs + 2, ge - 2
+        if ib - ia < 2:
+            continue
+        meds = []
+        for xx in range(ia, ib + 1):
+            col = sorted(lum(x0 + xx, y) for y in range(y0, y1 + 1))
+            meds.append(col[len(col) // 2])
+        if max(meds) - min(meds) >= 12 or min(meds) < med - 25:
+            cuts.append((a[1], b[0]))
+    if not cuts:
+        return None
+    ranges = []
+    start = segs[0][0]
+    for l_end, r_start in cuts:
+        ranges.append((start, l_end))
+        start = r_start
+    ranges.append((start, segs[-1][1]))
+    if len(ranges) < 2 or max(e - s + 1 for s, e in ranges) > 6 * h:
+        return None
+    return ranges
+
+
+def split_wide_labels(pix, boxes):
+    """把同一行里大间隔、底色断开的并排短标签拆回独立框；长句不拆"""
+    out = []
+    changed = False
+    for b in boxes:
+        if b.get("n", 1) != 1 or " " not in b.get("text", ""):
+            out.append(b)
+            continue
+        ranges = _split_parts_by_pixels(pix, b)
+        if not ranges:
+            out.append(b)
+            continue
+        widths = [e - s + 1 for s, e in ranges]
+        texts = _split_text_parts(b["text"], widths)
+        if not texts:
+            out.append(b)
+            continue
+        changed = True
+        for (s, e), t in zip(ranges, texts):
+            nb = dict(b)
+            nb["x"] = b["x"] + s
+            nb["x2"] = b["x"] + e + 1
+            nb["h"] = b.get("y2", 0) - b.get("y", 0)
+            nb["text"] = t
+            nb["n"] = 1
+            out.append(nb)
+    if not changed:
+        return boxes
+    res = OcrList(out)
+    res.orig_text = getattr(boxes, "orig_text", "") or "\n".join(b["text"] for b in out)
+    return res
+
+
 def _assemble_lines(segs):
     """同一行(纵向重叠)的碎片合并成整行,保持行结构对齐"""
     lines = []
@@ -413,10 +537,11 @@ def ocr_langs():
 def ocr(pix):
     """返回段落列表 {x,y,x2,y2,h,text}。优先 RapidOCR(PP-OCRv6),失败回退 Tesseract。"""
     try:
-        return ocr_rapid(pix)
+        boxes = ocr_rapid(pix)
     except Exception as e:
         print(f"RapidOCR failed, fallback to Tesseract: {e}", file=sys.stderr)
-        return ocr_tesseract(pix)
+        boxes = ocr_tesseract(pix)
+    return split_wide_labels(pix, boxes)
 
 
 def ocr_rapid(pix):
@@ -534,10 +659,43 @@ def colors(pix, box):
     sides += [med([at(x, y) for x in range(x0, x1 + 1)]) for y in (y0, y1)]
     inner = [at(x, y) for x in range(x0, x1, 2) for y in range(y0, y1, 2)] or edge
     dist = lambda p: sum((p[i] - bg[i]) ** 2 for i in range(3))
-    if box["n"] == 1:  # 中文的 OCR 框常偏高,按实际笔画高度定字号
-        ink = [y for y in range(y0 + 1, y1) if any(dist(at(x, y)) > 10000 for x in range(x0 + 1, x1, 2))]
-        if ink:
-            box["h"] = min(box["h"], ink[-1] - ink[0] + 1)
+    if box["n"] == 1:
+        # 单行框：按实际文字墨迹收缩高度；排除贯穿整列的进度条/边框和整行边框线
+        inner_cols = list(range(x0 + 1, x1, 2))
+        inner_rows = list(range(y0 + 1, y1))
+        tot = len(inner_cols)
+        if tot:
+            row_cnt, col_rows = {}, {}
+            for yy in inner_rows:
+                for xx in inner_cols:
+                    if dist(at(xx, yy)) > 10000:
+                        row_cnt[yy] = row_cnt.get(yy, 0) + 1
+                        col_rows[xx] = col_rows.get(xx, 0) + 1
+            h_in = max(1, len(inner_rows))
+            solid_cols = {xx for xx, c in col_rows.items()
+                          if h_in >= 16 and c >= 0.85 * h_in}
+            min_cnt = max(2, int(tot * 0.02))
+            ink_rows = []
+            for yy in inner_rows:
+                if yy not in row_cnt:
+                    continue
+                cnt = row_cnt[yy]
+                if solid_cols:
+                    cnt = sum(1 for xx in inner_cols if xx not in solid_cols
+                              and dist(at(xx, yy)) > 10000)
+                if cnt > tot * 0.8:  # 整行边框
+                    continue
+                if cnt >= min_cnt:
+                    ink_rows.append((yy, cnt))
+            if ink_rows:
+                clusters = []
+                for item in ink_rows:
+                    if clusters and item[0] - clusters[-1][-1][0] <= 2:
+                        clusters[-1].append(item)
+                    else:
+                        clusters.append([item])
+                best = max(clusters, key=lambda cl: sum(c for _, c in cl))
+                box["h"] = min(box["h"], best[-1][0] - best[0][0] + 1)
     fg = sorted(inner, key=dist)[int(len(inner) * 0.95)]
     if dist(fg) < 10000:
         fg = [0, 0, 0] if sum(bg) > 380 else [255, 255, 255]
@@ -574,8 +732,8 @@ def paint(cr, box, text, sides, fg):
     layout = PangoCairo.create_layout(cr)
     layout.set_wrap(Pango.WrapMode.WORD_CHAR)
     layout.set_text(text, -1)
-    # 二分字号:最大能放进框高的字号;段落尝试均衡断行宽度
-    base = max(7, int(min(box["h"], box.get("fs", box["h"])) * 0.92))
+    # 二分字号:最大能放进框高的字号;fs 已在 ShotWindow 按全屏中位行高封顶
+    base = max(7, int(box.get("fs", box["h"]) * 0.92))
     widths = [room_w] if box.get("n", 1) == 1 else [room_w * f for f in (1.0, 0.92, 0.85, 0.78)]
     best = None
     for cand_w in widths:
@@ -908,8 +1066,9 @@ class ShotWindow(Window):
                     for b in boxes:
                         b["colors"] = colors(self.pix, b)
                     med_h = statistics.median([b["h"] for b in boxes]) if boxes else 0
+                    cap_fs = med_h * 1.15
                     for b in boxes:
-                        b["fs"] = med_h if 0.7 * med_h < b["h"] < 1.6 * med_h else b["h"]
+                        b["fs"] = med_h if 0.7 * med_h < b["h"] < 1.6 * med_h else min(b["h"], cap_fs)
                         b["room"] = room(self.pix, b, boxes)
                     self.raw = boxes
                 phase = "translate"
