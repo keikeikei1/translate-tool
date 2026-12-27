@@ -36,4 +36,4 @@
 
 ## License
 
-MIT
+PolyForm Noncommercial 1.0.0（不允许商用）
